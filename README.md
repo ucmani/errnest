@@ -23,7 +23,9 @@ reachable. Browse everything in an interactive terminal dashboard.
 - [Why errnest](#why-errnest)
 - [Install](#install)
 - [Quickstart](#quickstart)
+- [Automatic error surfacing](#automatic-error-surfacing)
 - [The dashboard](#the-dashboard)
+- [AI explanations](#ai-explanations)
 - [AI backends](#ai-backends)
 - [CLI reference](#cli-reference)
 - [Embedding in other tools](#embedding-in-other-tools)
@@ -41,6 +43,9 @@ and their fixes, plus a fast way to ask "have I seen this before?" — from a
 shell one-liner, a TUI, or your own tooling.
 
 - **Local-first.** SQLite on disk, no server, no account, no telemetry.
+- **Can capture automatically.** A shell hook surfaces past fixes the moment
+  a command fails, with no extra step — see [Automatic error
+  surfacing](#automatic-error-surfacing).
 - **Provider-agnostic AI.** Ollama by default (fully offline); swap in
   OpenAI, an OpenAI-compatible endpoint, Anthropic, or Gemini via one config
   key. The rest of the codebase only ever calls `embed()` / `generate()`.
@@ -75,6 +80,39 @@ errnest doctor       # check provider + models + credentials
 errnest dashboard    # browse everything interactively
 ```
 
+Or skip manual capture entirely — see below.
+
+## Automatic error surfacing
+
+Two tiers, from fully hands-off to full detail:
+
+**Tier 1 — the shell hook.** Add to your `~/.zshrc` or `~/.bashrc`:
+
+```bash
+eval "$(errnest shell-init zsh)"   # or: bash
+```
+
+Every failed command is now captured automatically — no `errnest capture`
+needed. It's deliberately cheap (no AI call, <200ms) so it never adds
+noticeable latency to your prompt: it matches on the command string alone and
+shows past *resolved* fixes for that exact command. Tune what gets captured
+via `[capture]` in `~/.errnest/config.toml` (see
+[Configuration](#configuration)) — skip low-severity exit codes, ignore
+specific commands (`cd`, `git status`, …) or regex patterns, or turn it off
+entirely.
+
+**Tier 2 — `errnest run`.** For when you want the real thing:
+
+```bash
+errnest run docker compose up
+```
+
+Wraps the command, tees stderr (your terminal sees everything, unchanged),
+and on failure stores the *full* redacted error with an embedding — real
+semantic search against your history, not just an exact command-string match.
+An AI explanation is generated in the background by default (`--no-explain`
+to skip it).
+
 ## The dashboard
 
 `errnest dashboard` opens an interactive TUI (built with
@@ -97,6 +135,8 @@ clusters your error history (k-means over embeddings) once you've captured
 | `j` / `k` or `↑` / `↓` | Navigate the error list |
 | `r` | Mark selected error resolved |
 | `d` | Dismiss selected error (won't-fix) |
+| `u` | Reopen a resolved/won't-fix error back to open |
+| `e` | Ask the AI backend to explain the selected error |
 | `c` | Copy the fix text to your clipboard |
 | `s` | Focus search |
 | `/` | Focus filter chips |
@@ -105,7 +145,22 @@ clusters your error history (k-means over embeddings) once you've captured
 
 Search is semantic (embeddings + cosine similarity) when an embed backend is
 reachable, and degrades to a live substring filter when it isn't — with no
-error shown, just a quieter dashboard.
+error shown, just a quieter dashboard. Copy-fix uses a native clipboard tool
+(`pbcopy` / `xclip` / `wl-copy` / `clip`) so it works even in terminals that
+don't support OSC 52 clipboard sync.
+
+## AI explanations
+
+```bash
+errnest explain 7             # generate (or show a cached) explanation
+errnest explain 7 --regenerate
+```
+
+Generation always runs detached — the command returns immediately, and the
+result lands in the error's record whenever it finishes (check back with
+`errnest show 7` or the dashboard). Local models can genuinely take tens of
+seconds; nothing here blocks your terminal waiting for it. `errnest run` and
+the dashboard's `e` key generate the same way.
 
 ## AI backends
 
@@ -148,10 +203,15 @@ variable, and per-provider setup steps.
 | Command | Description |
 |---|---|
 | `errnest capture -c "<cmd>"` | Capture a failing command + error output (stdin) as unresolved |
+| `errnest run <cmd> [args...]` | Run + tee a command; capture full stderr + embedding on failure |
 | `errnest resolve <id> "<fix>"` | Record the fix and mark an error resolved |
+| `errnest edit <id>` | Edit an error's fix text in `$EDITOR` |
 | `errnest dismiss <id>` | Mark an error won't-fix |
+| `errnest reopen <id>` | Revert a resolved/won't-fix error back to open |
+| `errnest explain <id>` | Generate (in the background) or show a cached AI explanation |
 | `errnest search "<query>"` | Show the most similar past errors + fixes |
 | `errnest show <id>` | Full detail for one error |
+| `errnest shell-init zsh\|bash` | Print the Tier 1 auto-capture shell hook (see below) |
 | `errnest dashboard` | Open the interactive TUI |
 | `errnest doctor` | Check provider/model reachability and credentials |
 | `errnest config show` | Print effective config (secrets masked) |
@@ -186,8 +246,10 @@ Environment variables:
 | `ERRNEST_SIM_THRESHOLD` | Cosine-similarity cutoff for auto-surfacing | `0.7` |
 | `OLLAMA_HOST` | Ollama daemon URL | `http://localhost:11434` |
 
-Full config file reference, per-provider setup, and troubleshooting:
-[USAGE.md](USAGE.md).
+Tier 1 auto-capture is tuned via `[capture]` in `~/.errnest/config.toml`
+(`auto_capture`, `min_exit_code`, `ignore_commands`, `ignore_patterns`,
+`surface_threshold`, `quiet`). Full config file reference, per-provider
+setup, and troubleshooting: [USAGE.md](USAGE.md).
 
 ## How it works
 

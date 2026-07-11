@@ -9,8 +9,10 @@ this whole app under ``devnest errors``.
 from __future__ import annotations
 
 import os
+import re
 import sys
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 import typer
 from rich.console import Console
@@ -18,11 +20,13 @@ from rich.console import Console
 from . import config as cfg
 from .ai import get_backend, get_embed_backend
 from .client import ErnestClient
+from .store import Match
 
 app = typer.Typer(help="Local-first error/fix memory.", no_args_is_help=True)
 config_app = typer.Typer(help="View and change errnest configuration.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 console = Console()
+console_err = Console(stderr=True)
 
 
 # --------------------------------------------------------------- KB commands ---
@@ -66,6 +70,76 @@ def resolve(
         raise typer.Exit(code=1)
 
 
+@app.command("edit")
+def edit(error_id: int = typer.Argument(..., help="Error id.")) -> None:
+    """Edit an error's fix text in $EDITOR (like `git commit -e`).
+
+    Opens the current fix (if any) in your editor, with the error text shown
+    as commented-out context. Save and exit to apply; leave it unchanged (or
+    empty) to cancel. Marks the error resolved, same as `errnest resolve`.
+    """
+    import os
+    import shlex
+    import subprocess
+    import tempfile
+
+    from .store import Store
+
+    store = Store()
+    row = store.get(error_id)
+    if row is None:
+        console.print(f"[red]No error #{error_id}.[/red]")
+        raise typer.Exit(code=1)
+
+    existing = (row["fix_text"] or "").strip()
+    header = (
+        f"# Editing the fix for error #{error_id}: {row['failing_command'] or '?'}\n"
+        f"# Lines starting with '#' are stripped. Save and exit to apply;\n"
+        f"# leave this empty/unchanged to cancel.\n"
+        f"#\n"
+        f"# Error (redacted):\n"
+    )
+    for line in (row["error_text_redacted"] or "").splitlines()[:10]:
+        header += f"# {line}\n"
+    header += "#\n"
+
+    editor_cmd = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vi"
+
+    fd, path = tempfile.mkstemp(prefix=f"errnest-fix-{error_id}-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w") as tf:
+            tf.write(header)
+            tf.write(existing)
+
+        try:
+            subprocess.run(shlex.split(editor_cmd) + [path], check=False)
+        except OSError as exc:
+            console.print(
+                f"[red]Couldn't launch editor {editor_cmd!r}: {exc}. "
+                f"Set $EDITOR to a valid command.[/red]"
+            )
+            raise typer.Exit(code=1) from None
+
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+    finally:
+        os.unlink(path)
+
+    new_fix = "\n".join(
+        line for line in content.splitlines() if not line.strip().startswith("#")
+    ).strip()
+
+    if not new_fix:
+        console.print("[yellow]Empty fix — nothing changed.[/yellow]")
+        return
+    if new_fix == existing:
+        console.print("[dim]No changes.[/dim]")
+        return
+
+    store.set_fix(error_id, new_fix)
+    console.print(f"[green]Error #{error_id} fix updated.[/green]")
+
+
 @app.command("dismiss")
 def dismiss(error_id: int = typer.Argument(..., help="Error id to mark won't-fix.")) -> None:
     """Mark an error as won't-fix (excluded from future auto-surfacing)."""
@@ -74,6 +148,422 @@ def dismiss(error_id: int = typer.Argument(..., help="Error id to mark won't-fix
     else:
         console.print(f"[red]No error #{error_id}.[/red]")
         raise typer.Exit(code=1)
+
+
+@app.command("reopen")
+def reopen(
+    error_id: int = typer.Argument(..., help="Error id to reopen (undo resolve/dismiss)."),
+) -> None:
+    """Revert a resolved or won't-fix error back to open. Keeps its fix text."""
+    if ErnestClient().reopen(error_id):
+        console.print(f"[yellow]Error #{error_id} reopened.[/yellow]")
+    else:
+        console.print(f"[red]No error #{error_id}.[/red]")
+        raise typer.Exit(code=1)
+
+
+# ------------------------------------------------------ automatic surfacing ---
+# Tier 1: a fully automatic shell hook (see `shell-init`) fires this on every
+# non-zero exit. It must stay fast — no redaction, no embedding, no Ollama —
+# see Store.auto_capture_tier1 for the rationale.
+
+def _relative_time(iso_ts: Optional[str]) -> str:
+    if not iso_ts:
+        return "?"
+    try:
+        ts = datetime.fromisoformat(iso_ts)
+    except ValueError:
+        return "?"
+    now = datetime.now(timezone.utc) if ts.tzinfo else datetime.now()
+    secs = (now - ts).total_seconds()
+    if secs < 3600:
+        return f"{max(1, int(secs // 60))}m ago"
+    if secs < 86400:
+        return f"{int(secs // 3600)}h ago"
+    if secs < 86400 * 7:
+        return f"{int(secs // 86400)}d ago"
+    return f"{int(secs // (86400 * 7))}w ago"
+
+
+def _surface_panel(command: str, matches: List[Match]):
+    from rich.panel import Panel
+    from rich.text import Text
+
+    body = Text()
+    if not matches:
+        # Only reachable with surface_threshold=0 — "show even with no
+        # matches" per [capture] surface_threshold's documented behavior.
+        body.append(f"No past fixes yet for: {command}", style="dim")
+        return Panel(body, title="errnest", border_style="cyan", expand=False)
+    body.append(f"Similar past errors found for: {command}\n\n", style="bold")
+    for m in matches:
+        label = (m.error or "").splitlines()[0][:60] if m.error else command
+        body.append("● ", style="cyan")
+        body.append(f"{label} (resolved {_relative_time(m.resolved_at)})\n")
+        if m.fix:
+            fix_line = m.fix.splitlines()[0]
+            body.append(f"  Fix: {fix_line[:70]}\n", style="dim")
+        body.append("\n")
+    ids = "  ".join(f"#{m.id}" for m in matches)
+    body.append(
+        f"errnest show <id>  for full details · errnest resolve <id> \"...\" "
+        f"to update  [{ids}]",
+        style="dim italic",
+    )
+    return Panel(body, title="errnest", border_style="cyan", expand=False)
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    """Defensive bool coercion for config values.
+
+    ``config.set_value`` now stores real TOML booleans, but this also guards
+    against a hand-edited config with a quoted ``"false"`` string, which
+    would otherwise be truthy and silently defeat the gate it's meant to be.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "")
+    return bool(value)
+
+
+def _command_is_ignored(command: str, capture_cfg: Dict[str, Any]) -> bool:
+    """True if ``command`` matches an ignore_commands prefix or ignore_patterns regex.
+
+    ``ignore_commands`` is a prefix match (mirrors the shell hook's own
+    ``[[ "$cmd" == "$skip"* ]]`` check) so e.g. "git status" also excludes
+    "git status --short". A malformed user-supplied regex is skipped rather
+    than raised — a typo in config must never break auto-capture entirely.
+    """
+    for prefix in capture_cfg.get("ignore_commands", []) or []:
+        if command.startswith(prefix):
+            return True
+    patterns = (capture_cfg.get("ignore_patterns") or {}).get("patterns", [])
+    for pattern in patterns or []:
+        try:
+            if re.search(pattern, command):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+@app.command("_auto_capture", hidden=True)
+def auto_capture(
+    exit_code: int = typer.Option(..., "--exit-code"),
+    command: str = typer.Option(..., "--command"),
+    cwd: str = typer.Option(..., "--cwd"),
+    git_commit: str = typer.Option("", "--git-commit"),
+) -> None:
+    """Internal: fired by the shell hook on every failed command. Not for direct use.
+
+    Runs backgrounded from an interactive shell prompt — it must never leak a
+    raw traceback into the user's terminal, so every failure mode here is
+    swallowed rather than raised (mirrors ErnestClient.surface()'s contract).
+
+    This is the *authoritative* policy gate — the shell hook also bakes in a
+    fast-path check (skip forking Python at all for obviously-boring
+    commands), but this check always runs too, so it stays correct even
+    against a stale/unregenerated shell script or a direct manual invocation.
+    """
+    try:
+        capture_cfg = cfg.load_config().get("capture", {})
+        if not _as_bool(capture_cfg.get("auto_capture"), True):
+            return
+        if exit_code < int(capture_cfg.get("min_exit_code", 1)):
+            return
+        if _command_is_ignored(command, capture_cfg):
+            return
+
+        from .store import Store
+
+        inserted, matches = Store().auto_capture_tier1(
+            failing_command=command,
+            exit_code=exit_code,
+            cwd=cwd,
+            git_commit=git_commit or None,
+        )
+        if not inserted:
+            return
+        if len(matches) < int(capture_cfg.get("surface_threshold", 1)):
+            return
+        if _as_bool(capture_cfg.get("quiet"), False):
+            return
+        console_err.print(_surface_panel(command, matches))
+    except Exception:  # noqa: BLE001 - a background hook must never crash visibly
+        return
+
+
+# ------------------------------------------------------------------ shell hook ---
+# Registers the Tier 1 auto-capture on every non-zero exit. Command detection is
+# native in zsh (preexec/TRAPZERR); bash has no equivalent hook point, so it
+# falls back to a `trap ... DEBUG` approximation, which can occasionally
+# misattribute the captured command inside pipelines/compound commands — noted
+# inline below.
+#
+# Backgrounding via `( ... & )` (a subshell that itself exits immediately after
+# launching the background job) detaches the job from the parent shell's job
+# table, so no "[1] Done" notification appears — this is why stderr is *not*
+# redirected to /dev/null here: `_auto_capture` prints its surface box to
+# stderr, and it already swallows its own errors internally, so there is
+# nothing left that redirecting would need to hide.
+
+def _shell_array_literal(items: List[str]) -> str:
+    """Render a Python string list as a single-quoted, space-separated shell
+    array body (works for both zsh and bash array literal syntax)."""
+    return " ".join("'" + item.replace("'", "'\\''") + "'" for item in items)
+
+# The ignore-array and min-exit-code tokens below are plain-text sentinels,
+# not str.format() placeholders — the script itself is full of literal `{`/`}`
+# (function bodies) and `$name` references, either of which would collide
+# with a real templating engine. shell_init() replaces them with plain
+# .replace() calls instead. Baking config into the printed script means the
+# shell-level check is a *fast-path only* — it reflects config as of the last
+# `eval "$(errnest shell-init ...)"`, and goes stale until re-sourced after a
+# config change. `_auto_capture` re-reads config fresh on every invocation
+# regardless, so correctness never depends on the shell script being current.
+
+_ZSH_HOOK = r"""# errnest Tier 1: auto-capture every failed command.
+__errnest_last_cmd=""
+__errnest_preexec() { __errnest_last_cmd="$1" }
+
+__errnest_ignore=(__ERRNEST_IGNORE_ARRAY__)
+__errnest_min_exit_code=__ERRNEST_MIN_EXIT_CODE__
+
+TRAPZERR() {
+  local __ec=$?
+  local __cmd="$__errnest_last_cmd"
+  [[ -z "$__cmd" ]] && return
+  [[ "$__cmd" == errnest* ]] && return
+  (( __ec < __errnest_min_exit_code )) && return
+  local __skip
+  for __skip in "${__errnest_ignore[@]}"; do
+    [[ "$__cmd" == "$__skip"* ]] && return
+  done
+  ( command errnest _auto_capture \
+      --exit-code "$__ec" \
+      --command "$__cmd" \
+      --cwd "$PWD" \
+      --git-commit "$(git rev-parse --short HEAD 2>/dev/null)" \
+      & )
+  return $__ec
+}
+
+autoload -Uz add-zsh-hook
+add-zsh-hook preexec __errnest_preexec
+"""
+
+_BASH_HOOK = r"""# errnest Tier 1: auto-capture every failed command.
+# Note: bash has no native preexec/precmd hook pair (unlike zsh), so this uses
+# a DEBUG-trap approximation. It can occasionally capture the wrong command
+# inside pipelines or `&&`/`;`-chained compound commands, since DEBUG fires
+# before every simple command, not once per typed line. For exact behavior,
+# install bash-preexec (https://github.com/rcaloras/bash-preexec) — if
+# ~/.bash-preexec.sh is present, it's used instead of the approximation below.
+#
+# The exit code is always captured via an ERR trap (not raw `$?` inside a
+# precmd function) — with bash-preexec, other registered precmd_functions may
+# run before ours and clobber `$?` before we'd get to read it.
+__errnest_last_ec=0
+trap '__errnest_last_ec=$?' ERR
+
+__errnest_ignore=(__ERRNEST_IGNORE_ARRAY__)
+__errnest_min_exit_code=__ERRNEST_MIN_EXIT_CODE__
+
+__errnest_should_skip() {
+  local __cmd="$1" __skip
+  for __skip in "${__errnest_ignore[@]}"; do
+    [[ "$__cmd" == "$__skip"* ]] && return 0
+  done
+  return 1
+}
+
+if [[ -f "$HOME/.bash-preexec.sh" ]]; then
+  source "$HOME/.bash-preexec.sh"
+  __errnest_preexec() { __errnest_last_cmd="$1"; }
+  preexec_functions+=(__errnest_preexec)
+  __errnest_precmd() {
+    local __ec=$__errnest_last_ec
+    __errnest_last_ec=0
+    [[ $__ec -eq 0 ]] && return
+    (( __ec < __errnest_min_exit_code )) && return
+    local __cmd="$__errnest_last_cmd"
+    [[ -z "$__cmd" ]] && return
+    [[ "$__cmd" == errnest* ]] && return
+    __errnest_should_skip "$__cmd" && return
+    ( command errnest _auto_capture \
+        --exit-code "$__ec" \
+        --command "$__cmd" \
+        --cwd "$PWD" \
+        --git-commit "$(git rev-parse --short HEAD 2>/dev/null)" \
+        & )
+  }
+  precmd_functions+=(__errnest_precmd)
+else
+  __errnest_last_cmd=""
+  # $BASH_COMMAND for the DEBUG trap firing on PROMPT_COMMAND's own
+  # sub-commands (including this precmd function itself) would otherwise
+  # clobber the real captured command right before precmd reads it — exclude
+  # our own internal names inline rather than trying to track that with a
+  # flag (which has its own ordering race against the first DEBUG firing).
+  trap '[[ "$BASH_COMMAND" != __errnest_* ]] && __errnest_last_cmd=$BASH_COMMAND' DEBUG
+
+  __errnest_precmd() {
+    local __ec=$__errnest_last_ec
+    local __cmd="$__errnest_last_cmd"
+    __errnest_last_ec=0
+    [[ $__ec -eq 0 ]] && return
+    (( __ec < __errnest_min_exit_code )) && return
+    [[ -z "$__cmd" ]] && return
+    [[ "$__cmd" == errnest* ]] && return
+    [[ "$__cmd" == __errnest_precmd* ]] && return
+    __errnest_should_skip "$__cmd" && return
+    ( command errnest _auto_capture \
+        --exit-code "$__ec" \
+        --command "$__cmd" \
+        --cwd "$PWD" \
+        --git-commit "$(git rev-parse --short HEAD 2>/dev/null)" \
+        & )
+  }
+  PROMPT_COMMAND="__errnest_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+fi
+"""
+
+
+@app.command("shell-init")
+def shell_init(
+    shell: str = typer.Argument(..., help="Shell to generate the hook for: 'zsh' or 'bash'."),
+) -> None:
+    """Print a shell hook that auto-captures every failed command (Tier 1).
+
+    Add to your shell rc file:
+
+    \b
+      eval "$(errnest shell-init zsh)"   # in ~/.zshrc
+      eval "$(errnest shell-init bash)"  # in ~/.bashrc
+
+    Output is plain text meant for `eval` — never printed via Rich, so nothing
+    here can inject ANSI codes or wrap lines into the generated script. Bakes
+    in the current [capture] ignore_commands / min_exit_code as a fast-path
+    (re-run this after changing those in config.toml to pick up the change).
+    """
+    shell_name = shell.strip().lower()
+    if shell_name not in ("zsh", "bash"):
+        console_err.print(f"[red]Unsupported shell: {shell!r}. Use 'zsh' or 'bash'.[/red]")
+        raise typer.Exit(code=1)
+
+    capture_cfg = cfg.load_config().get("capture", {})
+    try:
+        min_exit_code = int(capture_cfg.get("min_exit_code", 1))
+    except (TypeError, ValueError):
+        min_exit_code = 1
+    array_literal = _shell_array_literal(capture_cfg.get("ignore_commands", []) or [])
+
+    template = _ZSH_HOOK if shell_name == "zsh" else _BASH_HOOK
+    script = template.replace("__ERRNEST_IGNORE_ARRAY__", array_literal).replace(
+        "__ERRNEST_MIN_EXIT_CODE__", str(min_exit_code)
+    )
+    print(script)
+
+
+# ------------------------------------------------------------------- run ---
+# Tier 2: `errnest run <command>` wraps a command, tees its stderr (terminal
+# still sees everything, unchanged), and on failure stores the *full* redacted
+# stderr with an embedding — unlike Tier 1's command-only auto-capture, this
+# gives real semantic search against the KB, not just exact command matches.
+
+def _tee_run(command_parts: List[str]) -> tuple[int, str]:
+    """Run ``command_parts``, streaming stdout/stderr to the terminal as normal
+    while also capturing stderr for storage. Returns (returncode, stderr_text)."""
+    import io
+    import subprocess
+    import threading
+
+    stderr_buffer = io.StringIO()
+    proc = subprocess.Popen(command_parts, stderr=subprocess.PIPE, stdout=None)
+
+    def tee_stderr() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            decoded = line.decode(errors="replace")
+            sys.stderr.write(decoded)
+            stderr_buffer.write(decoded)
+        proc.stderr.close()
+
+    t = threading.Thread(target=tee_stderr)
+    t.start()
+    proc.wait()
+    t.join()
+    return proc.returncode, stderr_buffer.getvalue()
+
+
+def _run_result_panel(
+    error_id: int, returncode: int, matches: List[Match], explaining: bool = False
+):
+    from rich.panel import Panel
+    from rich.text import Text
+
+    body = Text()
+    body.append(f"Stored as #{error_id}", style="bold")
+    body.append(f"  (errnest resolve {error_id} \"...\" to add a fix)\n")
+    if explaining:
+        body.append(
+            f"AI explanation generating in the background — check `errnest show {error_id}` "
+            f"shortly.\n",
+            style="dim",
+        )
+    if matches:
+        body.append("\nSimilar past errors:\n", style="bold")
+        for m in matches:
+            label = (m.error or "").splitlines()[0][:50] if m.error else (m.failing_command or "?")
+            body.append(f"● {m.score:.0%} — ", style="cyan")
+            body.append(f"{label} ({m.failing_command or '?'}, {_relative_time(m.resolved_at or m.timestamp)})\n")
+            if m.fix:
+                fix_line = m.fix.splitlines()[0]
+                body.append(f"  Fix: {fix_line[:70]}\n", style="dim")
+    return Panel(body, title=f"errnest captured error (exit {returncode})", border_style="cyan", expand=False)
+
+
+@app.command(
+    "run",
+    context_settings={"ignore_unknown_options": True},
+    help="Run a command, capture stderr on failure, and surface similar past errors.",
+)
+def run_wrapped(
+    command_parts: List[str] = typer.Argument(
+        ..., help="The command to run, e.g. `errnest run docker compose up`."
+    ),
+    explain_flag: bool = typer.Option(
+        True,
+        "--explain/--no-explain",
+        help="Generate an AI explanation in the background. On by default; adds no latency here.",
+    ),
+) -> None:
+    if not command_parts:
+        console_err.print("[red]No command given.[/red]")
+        raise typer.Exit(code=2)
+
+    returncode, stderr_text = _tee_run(command_parts)
+
+    if returncode == 0:
+        raise typer.Exit(code=0)
+
+    from .store import Store
+
+    store = Store()
+    command_str = " ".join(command_parts)
+    error_id = store.add_error(command_str, stderr_text, exit_code=returncode)
+    matches = store.similar_to(error_id, top_k=3)
+
+    explaining = explain_flag
+    if explain_flag:
+        _spawn_explain_worker(error_id)
+
+    console_err.print()
+    console_err.print(_run_result_panel(error_id, returncode, matches, explaining))
+    raise typer.Exit(code=returncode)
 
 
 @app.command("search")
@@ -114,6 +604,85 @@ def show(error_id: int = typer.Argument(..., help="Error id.")) -> None:
     if row["ai_explanation"]:
         console.print("\n[bold]AI explanation:[/bold]")
         console.print(row["ai_explanation"])
+
+
+def _spawn_explain_worker(error_id: int) -> None:
+    """Fire-and-forget: run `_explain_worker <id>` fully detached.
+
+    Uses ``sys.executable -m errnest.cli`` rather than the installed
+    ``errnest`` binary so this works the same in an editable/dev install
+    without depending on PATH. ``start_new_session=True`` detaches the child
+    from this process's session, so it keeps running (and can finish
+    populating the row) even after this command has already exited.
+    """
+    import subprocess
+    import sys
+
+    subprocess.Popen(
+        [sys.executable, "-m", "errnest.cli", "_explain_worker", str(error_id)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+@app.command("_explain_worker", hidden=True)
+def explain_worker(error_id: int = typer.Argument(...)) -> None:
+    """Internal: generates and stores an AI explanation. Not for direct use.
+
+    Runs fully detached from the command that spawned it — never prints
+    anything, never raises. Its only visible effect is ``ai_explanation``
+    eventually showing up on the row, whenever generation finishes.
+    """
+    try:
+        from .explain import generate_explanation
+        from .store import Store
+
+        store = Store()
+        row = store.get(error_id)
+        if row is None:
+            return
+        explanation = generate_explanation(
+            row["failing_command"], row["error_text_redacted"] or "", row["fix_text"] or None
+        )
+        if explanation:
+            store.set_ai_explanation(error_id, explanation)
+    except Exception:  # noqa: BLE001 - a detached background worker must never crash visibly
+        return
+
+
+@app.command("explain")
+def explain(
+    error_id: int = typer.Argument(..., help="Error id."),
+    regenerate: bool = typer.Option(
+        False, "--regenerate", "-r", help="Regenerate even if an explanation is already stored."
+    ),
+) -> None:
+    """Generate (in the background) or show a cached AI explanation.
+
+    Returns immediately — generation happens in a detached process, and the
+    result lands in the error's ``ai_explanation`` field whenever it's ready.
+    Check back with `errnest show <id>` or the dashboard.
+    """
+    from .store import Store
+
+    store = Store()
+    row = store.get(error_id)
+    if row is None:
+        console.print(f"[red]No error #{error_id}.[/red]")
+        raise typer.Exit(code=1)
+
+    if row["ai_explanation"] and not regenerate:
+        console.print(row["ai_explanation"])
+        console.print("[dim]([cyan]--regenerate[/cyan] to ask again)[/dim]")
+        return
+
+    _spawn_explain_worker(error_id)
+    console.print(
+        f"[dim]Generating explanation for #{error_id} in the background — "
+        f"check `errnest show {error_id}` shortly.[/dim]"
+    )
 
 
 # --------------------------------------------------------------- dashboard ---

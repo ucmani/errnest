@@ -58,6 +58,35 @@ def test_ollama_unavailable_raises():
             backend.generate("boom")
 
 
+def test_ollama_timeout_raises_with_a_distinct_message():
+    """A slow-but-reachable model should be diagnosable as a timeout, not
+    reported as the generic "is it running?" unreachable message."""
+    import httpx
+
+    from errnest.ai.ollama import OllamaBackend
+
+    backend = OllamaBackend()
+    with mock.patch("httpx.post", side_effect=httpx.ReadTimeout("timed out")):
+        with pytest.raises(AIUnavailableError, match="didn't respond within"):
+            backend.generate("boom")
+
+
+def test_ollama_gen_timeout_is_configurable_and_generous_by_default():
+    from errnest.ai.ollama import OllamaBackend
+
+    backend = OllamaBackend()
+    assert backend._gen_timeout == 180  # generous default — generate() runs detached
+    assert backend._embed_timeout == 30
+
+    resp = mock.Mock()
+    resp.raise_for_status = mock.Mock()
+    resp.json = mock.Mock(return_value={"response": "hi"})
+    with mock.patch("httpx.post", return_value=resp) as post:
+        backend.generate("boom")
+        _, kwargs = post.call_args
+        assert kwargs["timeout"] == 180
+
+
 # ------------------------------------------------------------------ openai ---
 
 def _fake_openai():
