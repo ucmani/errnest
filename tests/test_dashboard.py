@@ -33,7 +33,14 @@ def store(tmp_path, monkeypatch):
 
     fake_backend = mock.Mock()
     fake_backend.embed.side_effect = fake_embed
+    fake_backend.generate.return_value = "mock response"
     monkeypatch.setattr("errnest.store.get_embed_backend", lambda: fake_backend)
+    # The dashboard's provider-status probes (_provider_status /
+    # _probe_embed_offline) hold their own references to get_backend /
+    # get_embed_backend — mock those too, or every test silently makes a
+    # real (possibly slow, model-dependent) network call on mount.
+    monkeypatch.setattr("errnest.dashboard.get_backend", lambda: fake_backend)
+    monkeypatch.setattr("errnest.ai.get_embed_backend", lambda: fake_backend)
     return Store()
 
 
@@ -146,6 +153,228 @@ def test_resolve_dismiss_copy_actions(store):
             app.action_dismiss()
             await pilot.pause(0.1)
             assert store.get(ids[1])["status"] == STATUS_WONT_FIX
+
+    run(body())
+
+
+def test_copy_to_system_clipboard_uses_pbcopy_on_macos(monkeypatch):
+    from unittest import mock
+
+    import errnest.dashboard as dashboard_module
+
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    run_mock = mock.Mock()
+    monkeypatch.setattr("subprocess.run", run_mock)
+
+    ok = dashboard_module.copy_to_system_clipboard("some fix text")
+    assert ok is True
+    args, kwargs = run_mock.call_args
+    assert args[0] == ["pbcopy"]
+    assert kwargs["input"] == b"some fix text"
+
+
+def test_copy_to_system_clipboard_returns_false_when_no_tool_available(monkeypatch):
+    import errnest.dashboard as dashboard_module
+
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("subprocess.run", mock.Mock(side_effect=FileNotFoundError))
+
+    assert dashboard_module.copy_to_system_clipboard("text") is False
+
+
+def test_action_copy_fix_uses_native_clipboard_when_available(store):
+    eid = store.add_error("docker compose up", "port already in use", exit_code=1)
+    store.set_fix(eid, "the real fix text")
+
+    async def body():
+        app = ErrnestDashboard(store=store)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.1)
+            app._selected_id = eid
+
+            with mock.patch("errnest.dashboard.copy_to_system_clipboard", return_value=True) as native, \
+                 mock.patch.object(app, "copy_to_clipboard") as osc52:
+                app.action_copy_fix()
+                native.assert_called_once_with("the real fix text")
+                osc52.assert_not_called()  # native succeeded, no need for the fallback
+
+    run(body())
+
+
+def test_action_copy_fix_falls_back_to_osc52_when_no_native_tool(store):
+    eid = store.add_error("docker compose up", "port already in use", exit_code=1)
+    store.set_fix(eid, "the real fix text")
+
+    async def body():
+        app = ErrnestDashboard(store=store)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.1)
+            app._selected_id = eid
+
+            with mock.patch("errnest.dashboard.copy_to_system_clipboard", return_value=False), \
+                 mock.patch.object(app, "copy_to_clipboard") as osc52:
+                app.action_copy_fix()
+                osc52.assert_called_once_with("the real fix text")
+
+    run(body())
+
+
+def test_action_reopen_reverts_resolved_and_wont_fix_to_open(store):
+    ids = seed(store, 2)
+
+    async def body():
+        app = ErrnestDashboard(store=store)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.1)
+
+            app._selected_id = ids[0]
+            app.action_mark_resolved()
+            await pilot.pause(0.1)
+            assert store.get(ids[0])["status"] == STATUS_RESOLVED
+
+            app._selected_id = ids[0]
+            app.action_reopen()
+            await pilot.pause(0.1)
+            row = store.get(ids[0])
+            assert row["status"] == STATUS_OPEN
+            assert row["resolved_at"] is None
+
+            # Reopening an already-open error is a no-op (guarded).
+            app.action_reopen()
+            await pilot.pause(0.1)
+            assert store.get(ids[0])["status"] == STATUS_OPEN
+
+            app._selected_id = ids[1]
+            app.action_dismiss()
+            await pilot.pause(0.1)
+            app.action_reopen()
+            await pilot.pause(0.1)
+            assert store.get(ids[1])["status"] == STATUS_OPEN
+
+    run(body())
+
+
+def test_action_explain_generates_and_refreshes_detail(store, monkeypatch):
+    from unittest import mock
+
+    ids = seed(store, 1)
+    fake_backend = mock.Mock(generate=mock.Mock(return_value="Because of a port conflict."))
+    monkeypatch.setattr("errnest.explain.get_backend", lambda: fake_backend)
+
+    async def body():
+        app = ErrnestDashboard(store=store)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.1)
+            app._selected_id = ids[0]
+            app.action_explain()
+            await pilot.pause(0.3)  # worker runs generate_explanation in a thread
+            assert store.get(ids[0])["ai_explanation"] == "Because of a port conflict."
+
+    run(body())
+
+
+def test_action_explain_shows_persistent_in_progress_state(store, monkeypatch):
+    """The toast notification disappears in a few seconds, but local models
+    can take much longer — the detail panel itself must show an ongoing
+    "asking the model" state for as long as generation is actually running,
+    not just a transient toast that vanishes long before it's done."""
+    import time
+    from unittest import mock
+
+    ids = seed(store, 1)
+
+    def slow_generate(*a, **kw):
+        time.sleep(0.4)
+        return "slow explanation"
+
+    fake_backend = mock.Mock(generate=mock.Mock(side_effect=slow_generate))
+    monkeypatch.setattr("errnest.explain.get_backend", lambda: fake_backend)
+
+    async def body():
+        app = ErrnestDashboard(store=store)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.1)
+            app._selected_id = ids[0]
+            await app._show_selected()
+
+            app.action_explain()
+            await pilot.pause(0.1)  # generation still running (sleeps 0.4s)
+            assert ids[0] in app._explaining_ids
+            ai_widget = app.query_one("#detail-ai")
+            assert "asking the model" in str(ai_widget.render()).lower()
+
+            await pilot.pause(0.5)  # let it finish
+            assert ids[0] not in app._explaining_ids
+            ai_widget = app.query_one("#detail-ai")
+            assert "slow explanation" in str(ai_widget.render())
+
+    run(body())
+
+
+def test_action_explain_second_error_does_not_cancel_first(store, monkeypatch):
+    """Explaining a different error while one is already in flight must not
+    cancel the first (a shared worker "group" would do exactly that)."""
+    import time
+    from unittest import mock
+
+    ids = seed(store, 2)
+    calls = []
+
+    def slow_generate(prompt):
+        calls.append(prompt)
+        time.sleep(0.3)
+        return f"explained ({len(calls)})"
+
+    fake_backend = mock.Mock(generate=mock.Mock(side_effect=slow_generate))
+    monkeypatch.setattr("errnest.explain.get_backend", lambda: fake_backend)
+
+    async def body():
+        app = ErrnestDashboard(store=store)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.1)
+
+            app._selected_id = ids[0]
+            app.action_explain()
+            await pilot.pause(0.05)
+            app._selected_id = ids[1]
+            app.action_explain()
+            await pilot.pause(0.5)  # both should finish
+
+            assert store.get(ids[0])["ai_explanation"] is not None
+            assert store.get(ids[1])["ai_explanation"] is not None
+
+    run(body())
+
+
+def test_exit_does_not_block_on_a_pending_explain_worker(store, monkeypatch):
+    """Regression test: quitting used to hang if a slow generate() call was
+    still in flight, because asyncio.to_thread's default executor threads are
+    non-daemon and concurrent.futures joins them at interpreter exit. See
+    dashboard.run_in_daemon_thread."""
+    import time
+
+    ids = seed(store, 1)
+
+    def slow_generate(*a, **kw):
+        time.sleep(2)  # long enough that a real hang would fail this test
+        return "explained"
+
+    fake_backend = mock.Mock(generate=mock.Mock(side_effect=slow_generate))
+    monkeypatch.setattr("errnest.explain.get_backend", lambda: fake_backend)
+
+    async def body():
+        app = ErrnestDashboard(store=store)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause(0.1)
+            app._selected_id = ids[0]
+            app.action_explain()
+            await pilot.pause(0.3)  # worker has started, is now sleeping for 2s
+
+            t0 = time.time()
+            app.exit()
+            await pilot.pause(0.05)
+            elapsed = time.time() - t0
+            assert elapsed < 1.0, f"exit() took {elapsed:.2f}s — blocked on the pending worker"
 
     run(body())
 

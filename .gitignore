@@ -31,3 +31,6 @@ env/
 # Coverage
 .coverage
 htmlcov/
+
+# This is a library, not an application — no lock file to pin/ship
+uv.lock

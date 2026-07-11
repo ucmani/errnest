@@ -34,6 +34,10 @@ DEFAULTS: Dict[str, Any] = {
             "host": "http://localhost:11434",
             "embed_model": "nomic-embed-text",
             "gen_model": "llama3",
+            "embed_timeout": 30,
+            # Generous default: generation callers (`explain`, `run`) already
+            # run detached, so a slow local model isn't a UX problem.
+            "gen_timeout": 180,
         },
         "openai": {
             "api_key_env": "OPENAI_API_KEY",
@@ -54,6 +58,22 @@ DEFAULTS: Dict[str, Any] = {
             "api_key_env": "GEMINI_API_KEY",
             "embed_model": "models/text-embedding-004",
             "gen_model": "gemini-1.5-flash",
+        },
+    },
+    # Tier 1 auto-capture policy (the `shell-init` hook + `_auto_capture`).
+    # Scoped to Tier 1 only — `errnest run` (Tier 2) is an explicit, deliberate
+    # invocation and is never filtered by these.
+    "capture": {
+        "auto_capture": True,
+        "min_exit_code": 1,
+        "ignore_commands": [
+            "cd", "ls", "cat", "echo", "man", "git log",
+            "git status", "git diff", "clear", "exit",
+        ],
+        "surface_threshold": 1,
+        "quiet": False,
+        "ignore_patterns": {
+            "patterns": ["^vim ", "^nano ", "^less "],
         },
     },
 }
@@ -134,6 +154,29 @@ def _read_raw() -> Dict[str, Any]:
         return {}
 
 
+def _coerce_scalar(value: str) -> Any:
+    """Best-effort coerce a CLI-supplied string to a TOML-native type.
+
+    Without this, ``config set capture.auto_capture false`` would store the
+    literal *string* ``"false"`` — truthy in Python — so every boolean/int
+    config key would silently fail to gate anything downstream. bool is
+    checked before int/float since ``True``/``False`` would otherwise never
+    be reached (str values here, so no bool-is-a-subclass-of-int ambiguity).
+    """
+    low = value.strip().lower()
+    if low in ("true", "false"):
+        return low == "true"
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    return value
+
+
 def set_value(dotted_key: str, value: str) -> None:
     """Set a single dotted key (e.g. ``ai.provider``) and persist to disk.
 
@@ -152,7 +195,7 @@ def set_value(dotted_key: str, value: str) -> None:
             nxt = {}
             cursor[part] = nxt
         cursor = nxt
-    cursor[parts[-1]] = value
+    cursor[parts[-1]] = _coerce_scalar(value)
 
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
