@@ -73,3 +73,6 @@ class ErnestClient:
 
     def dismiss(self, error_id: int) -> bool:
         return self._store.dismiss(error_id)
+
+    def reopen(self, error_id: int) -> bool:
+        return self._store.reopen(error_id)

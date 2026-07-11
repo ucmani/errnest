@@ -20,9 +20,9 @@ import sqlite3
 import struct
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .ai import AIUnavailableError, get_embed_backend
 from .redaction import normalize, redact
@@ -178,9 +178,17 @@ class Store:
         error_text: str,
         cwd: Optional[str] = None,
         exit_code: Optional[int] = None,
+        git_commit: Optional[str] = None,
     ) -> int:
+        """Full capture path: redacts, normalizes, and embeds ``error_text``.
+
+        ``git_commit``: pass a pre-computed value (e.g. from a shell hook) to
+        skip the ``git rev-parse`` subprocess call here; omit it to have this
+        method detect it itself (the original behavior).
+        """
         cwd = cwd or os.getcwd()
         embedding = self._try_embed(error_text)
+        resolved_git_commit = git_commit if git_commit is not None else _git_commit(cwd)
         with self._connect() as conn:
             cur = conn.execute(
                 """INSERT INTO errors
@@ -197,10 +205,65 @@ class Store:
                     _pack(embedding) if embedding else None,
                     STATUS_OPEN,
                     exit_code,
-                    _git_commit(cwd),
+                    resolved_git_commit,
                 ),
             )
             return int(cur.lastrowid)
+
+    def auto_capture_tier1(
+        self,
+        failing_command: str,
+        exit_code: int,
+        cwd: str,
+        git_commit: Optional[str] = None,
+        dedup_window_seconds: int = 5,
+        match_limit: int = 3,
+    ) -> Tuple[bool, List[Match]]:
+        """Fast, SQL-only auto-capture fired on every failed shell command.
+
+        No redaction/normalization/embedding — this must stay fast (it runs on
+        every non-zero exit, synchronously, from a shell hook). Deliberately
+        stores the row with ``status=STATUS_OPEN`` rather than a separate
+        "new" status: the dashboard already derives a "new" badge from
+        recency (<24h) over ``open`` rows, so a real fourth status would
+        fragment that model for no behavioral gain.
+
+        Returns ``(inserted, matches)``:
+          - ``inserted=False`` when this exact (command, exit_code, cwd) was
+            already captured within ``dedup_window_seconds`` — nothing is
+            written, ``matches`` is empty.
+          - ``matches`` are past *resolved* errors with the same
+            ``failing_command`` (exact string match only — no embedding
+            involved, that's Tier 2's job), most recently resolved first.
+        """
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=dedup_window_seconds)).isoformat()
+        with self._connect() as conn:
+            dup = conn.execute(
+                """SELECT 1 FROM errors
+                   WHERE failing_command = ? AND exit_code = ? AND cwd = ?
+                     AND timestamp >= ? LIMIT 1""",
+                (failing_command, exit_code, cwd, cutoff),
+            ).fetchone()
+            if dup is not None:
+                return False, []
+
+            conn.execute(
+                """INSERT INTO errors
+                   (timestamp, cwd, failing_command, error_text_redacted,
+                    error_text_normalized, embedding, fix_text, status,
+                    exit_code, git_commit)
+                   VALUES (?, ?, ?, NULL, NULL, NULL, '', ?, ?, ?)""",
+                (now.isoformat(), cwd, failing_command, STATUS_OPEN, exit_code, git_commit or None),
+            )
+
+            rows = conn.execute(
+                """SELECT * FROM errors
+                   WHERE failing_command = ? AND status = ?
+                   ORDER BY resolved_at DESC LIMIT ?""",
+                (failing_command, STATUS_RESOLVED, match_limit),
+            ).fetchall()
+        return True, [self._to_match(row, score=0.0) for row in rows]
 
     def set_fix(self, error_id: int, fix_text: str) -> bool:
         with self._connect() as conn:
@@ -215,6 +278,20 @@ class Store:
         with self._connect() as conn:
             cur = conn.execute(
                 "UPDATE errors SET status = ? WHERE id = ?", (STATUS_WONT_FIX, error_id)
+            )
+            return cur.rowcount > 0
+
+    def reopen(self, error_id: int) -> bool:
+        """Revert a resolved or won't-fix error back to open.
+
+        ``fix_text`` is kept (not cleared) — reopening usually means the fix
+        didn't fully hold, and the old note is still useful context; it gets
+        overwritten if/when the error is resolved again via `set_fix`.
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE errors SET status = ?, resolved_at = NULL WHERE id = ?",
+                (STATUS_OPEN, error_id),
             )
             return cur.rowcount > 0
 

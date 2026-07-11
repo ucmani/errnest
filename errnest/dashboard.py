@@ -11,8 +11,10 @@ Patterns tab that clusters captured errors via a small pure-Python k-means
 
 from __future__ import annotations
 
+import asyncio
 import math
 import random
+import threading
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -26,6 +28,89 @@ from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, St
 from .ai import AIUnavailableError, get_backend
 from .config import load_config
 from .store import STATUS_OPEN, STATUS_RESOLVED, STATUS_WONT_FIX, Match, Store
+
+
+async def run_in_daemon_thread(func, *args):
+    """Like ``asyncio.to_thread``, but on a throwaway ``daemon=True`` thread.
+
+    ``asyncio.to_thread`` runs on the default ``ThreadPoolExecutor``, whose
+    worker threads are *not* daemon threads — and ``concurrent.futures``
+    registers an atexit hook that joins all pending work before the
+    interpreter can exit. A slow/hanging Ollama call still in flight (up to
+    the configured ``gen_timeout``) would silently block 'q'/Ctrl-C from
+    actually terminating the process. A plain daemon thread is invisible to
+    that hook: if it's still running when the app exits, Python just drops it.
+    """
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def deliver(value, is_exception: bool) -> None:
+        try:
+            if is_exception:
+                future.set_exception(value)
+            else:
+                future.set_result(value)
+        except asyncio.InvalidStateError:
+            pass  # awaiter already gave up (e.g. cancelled) — nothing to deliver to
+
+    def runner() -> None:
+        try:
+            result = func(*args)
+        except Exception as exc:  # noqa: BLE001 - propagated to the awaiter below
+            error = exc
+        else:
+            error = None
+        try:
+            # The app (and its event loop) may have already shut down by the
+            # time this daemon thread finishes — that's expected, not a bug.
+            if error is not None:
+                loop.call_soon_threadsafe(deliver, error, True)
+            else:
+                loop.call_soon_threadsafe(deliver, result, False)
+        except RuntimeError:
+            pass  # event loop is closed — the app already exited
+
+    threading.Thread(target=runner, daemon=True).start()
+    return await future
+
+
+def copy_to_system_clipboard(text: str) -> bool:
+    """Best-effort clipboard copy via a native OS command.
+
+    Textual's own ``App.copy_to_clipboard`` writes an OSC 52 terminal escape
+    sequence, which many terminals — notably macOS's default Terminal.app —
+    don't support, so it silently does nothing there. A native command-line
+    tool is far more reliable for the common case (a local terminal session).
+    Returns True if a copy command actually ran successfully.
+    """
+    import platform
+    import subprocess
+
+    system = platform.system()
+    if system == "Darwin":
+        candidates = [["pbcopy"]]
+    elif system == "Linux":
+        candidates = [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
+    elif system == "Windows":
+        candidates = [["clip"]]
+    else:
+        candidates = []
+
+    for cmd in candidates:
+        try:
+            subprocess.run(
+                cmd,
+                input=text.encode(),
+                check=True,
+                timeout=3,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
 
 _STATUS_BADGE = {
     "new": "[bold cyan]● new[/bold cyan]",
@@ -264,19 +349,23 @@ class DetailPanel(VerticalScroll):
         self.query_one("#similar-label", Label).display = False
         self.query_one("#detail-similar", Vertical).display = False
 
-    async def show(self, match: Match, similar: Optional[List[Match]]) -> None:
+    async def show(self, match: Match, similar: Optional[List[Match]], explaining: bool = False) -> None:
         self.query_one("#detail-title", Static).update(f"[bold]#{match.id}  {match.failing_command or '?'}[/bold]")
         if match.status == STATUS_OPEN:
             resolve_label = "[reverse] r mark resolved [/reverse]"
             dismiss_label = "[reverse] d dismiss [/reverse]"
+            reopen_label = "[dim]already open[/dim]"
         elif match.status == STATUS_RESOLVED:
             resolve_label = "[dim]already resolved[/dim]"
             dismiss_label = "[reverse] d dismiss [/reverse]"
+            reopen_label = "[reverse] u reopen [/reverse]"
         else:  # wont-fix
             resolve_label = "[reverse] r mark resolved [/reverse]"
             dismiss_label = "[dim]already dismissed[/dim]"
+            reopen_label = "[reverse] u reopen [/reverse]"
         self.query_one("#detail-actions", Static).update(
-            f"[reverse] c copy fix [/reverse]  {resolve_label}  {dismiss_label}"
+            f"[reverse] c copy fix [/reverse]  {resolve_label}  {dismiss_label}  "
+            f"{reopen_label}  [reverse] e explain [/reverse]"
         )
         self.query_one("#detail-metadata", Static).update(
             f"command:    {match.failing_command or '-'}\n"
@@ -290,12 +379,20 @@ class DetailPanel(VerticalScroll):
         self.query_one("#detail-fix", Static).update(
             match.fix or "[dim]Not resolved yet — press 'r' to mark resolved.[/dim]"
         )
-        if match.ai_explanation:
+        if explaining:
+            # A persistent in-panel indicator, not just a toast — local models
+            # can genuinely take tens of seconds, and the toast notification
+            # disappears long before generation finishes, which otherwise
+            # reads as "nothing is happening" rather than "still working".
+            self.query_one("#detail-ai", Static).update(
+                "[dim]Asking the model… this can take a while for local models.[/dim]"
+            )
+        elif match.ai_explanation:
             model = _current_gen_model()
             self.query_one("#detail-ai", Static).update(f"[dim](AI-inferred · {model})[/dim]\n{match.ai_explanation}")
         else:
             self.query_one("#detail-ai", Static).update(
-                "[dim]Resolve this error to generate an AI explanation.[/dim]"
+                "[dim]Press 'e' to ask the model to explain this error.[/dim]"
             )
         await self._show_similar(similar)
 
@@ -540,7 +637,9 @@ class ErrnestDashboard(App):
         ("k", "cursor_up", "Up"),
         ("r", "mark_resolved", "Resolve"),
         ("d", "dismiss", "Dismiss"),
+        ("u", "reopen", "Reopen"),
         ("c", "copy_fix", "Copy fix"),
+        ("e", "explain", "Explain"),
         ("s", "focus_search", "Search"),
         ("/", "focus_filters", "Filters"),
         ("p", "show_patterns", "Patterns"),
@@ -565,6 +664,7 @@ class ErrnestDashboard(App):
         self._embed_offline = False
         self._patterns_cache: Optional[List[ClusterSummary]] = None
         self._search_timer = None
+        self._explaining_ids: set = set()
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -615,20 +715,28 @@ class ErrnestDashboard(App):
     # -- data loading ---------------------------------------------------------
     def reload_data(self) -> None:
         self._all_errors = self._store.list_errors()
-        self._refresh_header()
-        # Probed once per reload (not per keystroke) so typing in search
-        # doesn't hammer Ollama: search needs *embeddings* specifically,
-        # which can be up even when the gen model isn't (e.g. gen_model not
-        # pulled) — a separate condition from the header's provider status.
-        self._embed_offline = self._probe_embed_offline()
+        self._refresh_local_header()
+        # Reachability probes hit the network (Ollama/OpenAI/etc.) and must
+        # never block startup or a reload — a slow/hanging backend used to
+        # freeze the whole UI here for up to the configured generate timeout
+        # (which can legitimately be minutes now that `explain`/`run`'s
+        # detached callers want a generous one). Backgrounded via a thread so
+        # the header just shows "checking..." until it resolves.
+        self.run_worker(self._reload_provider_status(), exclusive=True, group="provider-status")
         self.run_worker(self._apply_filters(), exclusive=True)
 
-    def _refresh_header(self) -> None:
-        provider, model = self._provider_status()
+    def _refresh_local_header(self) -> None:
+        """The parts of the header that need no network — always instant."""
         n = len(self._all_errors)
-        self.sub_title = f"provider: {provider} · {model} · {n} error{'s' if n != 1 else ''}"
+        self.sub_title = f"provider: checking… · {n} error{'s' if n != 1 else ''}"
         self.query_one(StatsBar).update(self.query_one(StatsBar).render_stats(self._all_errors))
         self.query_one(TabRow).update(self.query_one(TabRow).render_row(self._all_errors))
+
+    async def _reload_provider_status(self) -> None:
+        provider, model = await run_in_daemon_thread(self._provider_status)
+        self._embed_offline = await run_in_daemon_thread(self._probe_embed_offline)
+        n = len(self._all_errors)
+        self.sub_title = f"provider: {provider} · {model} · {n} error{'s' if n != 1 else ''}"
 
     @staticmethod
     def _probe_embed_offline() -> bool:
@@ -732,7 +840,8 @@ class ErrnestDashboard(App):
         match = next((e for e in self._visible if e.id == self._selected_id), None)
         if match is not None:
             similar = self._compute_similar(match)
-            await self.query_one("#right-panel", DetailPanel).show(match, similar)
+            explaining = match.id in self._explaining_ids
+            await self.query_one("#right-panel", DetailPanel).show(match, similar, explaining)
 
     def _compute_similar(self, match: Match) -> Optional[List[Match]]:
         if self._embed_offline:
@@ -837,6 +946,14 @@ class ErrnestDashboard(App):
         self.notify(f"Error #{match.id} marked won't-fix.")
         self.reload_data()
 
+    def action_reopen(self) -> None:
+        match = self._selected_match()
+        if match is None or match.status == STATUS_OPEN:
+            return
+        self._store.reopen(match.id)
+        self.notify(f"Error #{match.id} reopened.")
+        self.reload_data()
+
     def action_copy_fix(self) -> None:
         match = self._selected_match()
         if match is None:
@@ -844,8 +961,66 @@ class ErrnestDashboard(App):
         if not match.fix:
             self.notify("No fix text to copy yet.", severity="warning")
             return
-        self.copy_to_clipboard(match.fix)
-        self.notify(f"Copied fix for #{match.id} to clipboard.")
+        # Try a native clipboard tool first — much more reliable than
+        # Textual's OSC 52 escape sequence, which macOS's default
+        # Terminal.app (and several others) don't support and silently
+        # no-ops on. Fall back to OSC 52 for terminals/SSH sessions where
+        # it's the only thing that can reach the *local* clipboard.
+        if copy_to_system_clipboard(match.fix):
+            self.notify(f"Copied fix for #{match.id} to clipboard.")
+        else:
+            self.copy_to_clipboard(match.fix)
+            self.notify(
+                f"Sent fix for #{match.id} to the terminal's clipboard sync "
+                f"(no native clipboard tool found — this only works if your "
+                f"terminal supports OSC 52).",
+                severity="warning",
+            )
+
+    def action_explain(self) -> None:
+        match = self._selected_match()
+        if match is None or not (match.error or "").strip():
+            self.notify("No error text to explain yet.", severity="warning")
+            return
+        if match.id in self._explaining_ids:
+            self.notify(f"Already asking the model about #{match.id}.")
+            return
+        self._explaining_ids.add(match.id)
+        self.notify(f"Asking the model to explain #{match.id}... (can take a while for local models)")
+        if self._selected_id == match.id:
+            self.run_worker(self._show_selected(), exclusive=True, group="detail")
+        # Grouped per error id (not one shared "explain" group): explaining a
+        # different error must not cancel an unrelated one already in flight.
+        self.run_worker(self._do_explain(match.id), exclusive=True, group=f"explain-{match.id}")
+
+    async def _do_explain(self, error_id: int) -> None:
+        from .explain import generate_explanation_verbose
+
+        match = next((e for e in self._all_errors if e.id == error_id), None)
+        if match is None:
+            self._explaining_ids.discard(error_id)
+            return
+        try:
+            explanation, detail = await run_in_daemon_thread(
+                generate_explanation_verbose, match.failing_command, match.error, match.fix or None
+            )
+        except Exception as exc:  # noqa: BLE001 - run_in_daemon_thread itself never should, but stay defensive
+            explanation, detail = None, f"{exc.__class__.__name__}: {exc}"
+        finally:
+            self._explaining_ids.discard(error_id)
+
+        if explanation:
+            self._store.set_ai_explanation(error_id, explanation)
+            match.ai_explanation = explanation
+            self.notify(f"Explanation ready for #{error_id}.")
+        else:
+            # Surface the *actual* failure (timeout, connection refused, bad
+            # model name, ...) instead of a generic "didn't work" — this is
+            # exactly the detail that was previously swallowed and impossible
+            # to diagnose from the dashboard alone.
+            self.notify(f"Explain failed for #{error_id}: {detail}", severity="error", timeout=10)
+        if self._selected_id == error_id:
+            await self._show_selected()
 
 
 def main() -> None:

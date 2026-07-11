@@ -92,6 +92,11 @@ embed_fallback = "ollama"    # used for embeddings when `provider` can't embed (
 host = "http://localhost:11434"
 embed_model = "nomic-embed-text"
 gen_model = "llama3"
+embed_timeout = 30           # seconds
+gen_timeout = 180            # seconds — generous by default: `explain`/`run`
+                              # generate in the background, so a slow local
+                              # model isn't a UX problem the way a short
+                              # timeout would make it look "unreachable"
 
 [ai.openai]
 api_key_env = "OPENAI_API_KEY"
@@ -114,6 +119,22 @@ gen_model = "claude-haiku-4-5"
 api_key_env = "GEMINI_API_KEY"
 embed_model = "models/text-embedding-004"
 gen_model = "gemini-1.5-flash"
+
+[capture]
+# Policy for the Tier 1 shell hook (`errnest shell-init`) — never applies to
+# `errnest run`, which is an explicit, deliberate invocation.
+auto_capture = true          # false disables the hook entirely
+min_exit_code = 1            # ignore exit codes below this (0 = success)
+surface_threshold = 1        # min resolved matches needed to show a fix box;
+                              # 0 = always show something, even "no past fixes"
+quiet = false                # true = capture silently, never print a box
+ignore_commands = [          # prefix match — "git status" also excludes
+  "cd", "ls", "cat", "echo", "man", "git log",  # "git status --short"
+  "git status", "git diff", "clear", "exit",
+]
+
+[capture.ignore_patterns]
+patterns = ["^vim ", "^nano ", "^less "]   # regex, matched against the command
 ```
 
 ### Editing config
@@ -125,8 +146,20 @@ minimal diffs:
 errnest config set ai.provider anthropic
 errnest config set ai.anthropic.gen_model claude-opus-4-8
 errnest config set ai.openai-compatible.base_url http://localhost:11434/v1
+errnest config set capture.auto_capture false     # coerced to a real bool
+errnest config set capture.min_exit_code 2         # coerced to a real int
 errnest config show     # print the effective (merged) config, secrets masked
 ```
+
+Values are coerced to the right TOML type automatically — `"true"`/`"false"`
+become real booleans, numeric strings become ints/floats, everything else
+stays a string. This matters: a config value that's supposed to be a boolean
+but ends up stored as the *string* `"false"` would be truthy in Python and
+silently fail to do anything.
+
+List-valued keys (`capture.ignore_commands`, `capture.ignore_patterns.patterns`)
+can't be set via `config set` (it only writes scalars) — edit
+`~/.errnest/config.toml` directly for those.
 
 `config show` never prints a raw API key — it shows the env var name and
 whether it's currently set, e.g. `"ANTHROPIC_API_KEY (set)"`.
@@ -234,6 +267,16 @@ Once you've fixed it, record how:
 errnest resolve 7 "bumped the healthcheck timeout to 60s in docker-compose.yml"
 ```
 
+For anything longer than a one-liner, `errnest edit 7` opens the fix in
+`$EDITOR` instead (see [§7](#7-automatic-error-surfacing--ai-explanations)).
+
+### Changed your mind?
+
+```bash
+errnest dismiss 7    # won't-fix — excluded from future auto-surfacing
+errnest reopen 7     # revert resolved/won't-fix back to open; keeps the fix text
+```
+
 ### Search past errors
 
 ```bash
@@ -255,7 +298,90 @@ errnest show 7
 
 ---
 
-## 7. Embedding errnest in another tool
+## 7. Automatic error surfacing & AI explanations
+
+### Tier 1 — the shell hook (fast, no AI call)
+
+```bash
+eval "$(errnest shell-init zsh)"    # add this line to ~/.zshrc
+eval "$(errnest shell-init bash)"   # or ~/.bashrc
+```
+
+Every failed command now gets captured automatically, and if it matches a
+past *resolved* error's command string exactly, a fix box prints — no
+`errnest capture` needed. It's deliberately cheap: no embedding, no AI call,
+a <200ms budget, because it runs on **every** failed command. Matching is by
+exact command string, not semantic similarity — that's Tier 2's job.
+
+zsh uses its native `preexec`/`TRAPZERR` hooks (exact). bash has no
+equivalent, so it uses [bash-preexec](https://github.com/rcaloras/bash-preexec)
+if `~/.bash-preexec.sh` is present, else a `trap ... DEBUG` approximation that
+can occasionally misattribute the command inside pipelines/compound commands.
+
+Tune what gets captured via `[capture]` in `~/.errnest/config.toml` — see
+[§3](#3-configuration-file). After changing `ignore_commands` or
+`min_exit_code`, re-run `eval "$(errnest shell-init ...)"` (or restart your
+shell) to bake the new values into the hook's fast-path check — the
+authoritative check (`errnest _auto_capture`, called internally) always reads
+config fresh regardless, so correctness never depends on re-sourcing, only
+the shell-level fast-path does.
+
+To disable the hook without removing the `eval` line: `errnest config set
+capture.auto_capture false`.
+
+### Tier 2 — `errnest run` (full detail, real semantic search)
+
+```bash
+errnest run docker compose up
+errnest run pytest tests/
+errnest run pip install -r requirements.txt
+```
+
+Wraps the command: stdout passes through unchanged, stderr is teed (your
+terminal sees it exactly as normal, while errnest also captures it). On
+failure, the full redacted stderr is stored with an embedding and searched
+semantically against your history — this is the "real deal" compared to Tier
+1's exact-command matching.
+
+```text
+── errnest captured error (exit 1) ─────────────────────
+Stored as #12  (errnest resolve 12 "..." to add a fix)
+
+AI explanation generating in the background — check `errnest show 12` shortly.
+
+Similar past errors:
+● 94% — Port 5432 already in use (docker compose up, 2d ago)
+  Fix: docker stop $(docker ps -q --filter publish=5432)
+─────────────────────────────────────────────────────────
+```
+
+Flags starting with `-`/`--` in the wrapped command reach the wrapped command
+itself, not errnest (`errnest run pip install -r requirements.txt` passes
+`-r` through to `pip`). `--explain`/`--no-explain` (before the wrapped
+command) controls whether an AI explanation is generated — on by default.
+
+### AI explanations
+
+```bash
+errnest explain 12               # generate (or print a cached) explanation
+errnest explain 12 --regenerate  # force a fresh one
+```
+
+Generation always runs in a **detached background process** — the command
+returns in well under a second regardless of how long the model takes.
+Check back with `errnest show 12`, `errnest explain 12` again (prints the
+cached result), or the dashboard. The same applies to `errnest run`'s
+automatic explanation and the dashboard's `e` keybinding — nothing in errnest
+blocks your terminal waiting on a slow local model.
+
+If explanation generation keeps failing, the failure reason (timeout,
+connection refused, missing model, ...) is now surfaced directly — in the
+dashboard via a notification, or check `errnest doctor` for the underlying
+provider/model status.
+
+---
+
+## 8. Embedding errnest in another tool
 
 ```python
 from errnest import ErnestClient
@@ -288,7 +414,7 @@ no matches, not a crash in your host tool.
 
 ---
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
@@ -297,3 +423,7 @@ no matches, not a crash in your host tool.
 | Search only ever text-matches, never semantic | Embed backend unreachable | Run `errnest doctor`; if using Anthropic, check the `embed_fallback` provider specifically |
 | `errnest config set` doesn't seem to take effect | A previous Python process cached the backend | Backends are cached per-process (`functools.lru_cache`); restart the process, or call `errnest.ai.reset_cache()` in long-running code after changing config |
 | Nothing captured after piping in an empty error | `capture` requires non-empty stdin | Confirm the failing command actually printed to stderr/stdout before the pipe |
+| `errnest explain` / `errnest run` say the backend is "unreachable" but `doctor` says it's fine | `doctor` sends a trivial "ping" prompt; a real explanation prompt against a slow local model can take much longer | Check `[ai.ollama] gen_timeout` (default 180s) is high enough for your model; the dashboard now shows the actual failure reason (timeout vs. connection refused) instead of a generic message |
+| Tier 1 shell hook isn't firing for a command you expect it to | `min_exit_code`, `ignore_commands`, or `ignore_patterns` filtered it, or the shell script is stale | Check `[capture]` in config; re-run `eval "$(errnest shell-init <shell>)"` after changing those keys |
+| Dashboard's copy-fix (`c`) doesn't seem to copy anything | Your terminal doesn't support OSC 52 and no native clipboard tool (`pbcopy`/`xclip`/`wl-copy`/`clip`) was found | Install one for your platform; errnest tries it before falling back to OSC 52 |
+| Pressing `q` in the dashboard used to hang, needing Ctrl-C | Fixed as of 0.2.0 — background AI calls now run on daemon threads, which never block process exit | Upgrade; if it still happens, check for stray `errnest` processes competing for the same local model (`ps aux \| grep errnest`) |
