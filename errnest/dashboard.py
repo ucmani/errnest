@@ -705,8 +705,8 @@ class ErrnestDashboard(App):
                 await left.mount(
                     Static(
                         "No errors captured yet.\n\n"
-                        "Run:  eval \"$(errnest shell-init zsh)\"\n"
-                        "then: errnest capture   after your next failed command.",
+                        "After a command fails, run:\n"
+                        "  the-command 2>&1 | errnest capture -c \"the-command\"",
                         id="onboarding",
                         classes="onboarding",
                     )

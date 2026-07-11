@@ -12,8 +12,8 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List
 
-from .base import AIBackend, AIUnavailableError
 from ..config import load_config
+from .base import AIBackend, AIUnavailableError
 
 
 class AnthropicBackend(AIBackend):

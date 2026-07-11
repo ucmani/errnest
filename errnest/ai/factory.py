@@ -12,8 +12,8 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Any, Dict
 
-from .base import AIBackend, AIUnavailableError
 from ..config import load_config
+from .base import AIBackend, AIUnavailableError
 
 
 def _ai_config() -> Dict[str, Any]:
