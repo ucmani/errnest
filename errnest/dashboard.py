@@ -1,0 +1,856 @@
+"""``errnest dashboard`` — an interactive Textual TUI over the error/fix store.
+
+Real SQLite-backed data (via :mod:`errnest.store` directly — one shared
+``Store`` instance, no duplicate DB connections or Ollama calls),
+selection-driven detail view, tag/status filtering, search (semantic when
+embeddings are reachable, degrading to a substring filter otherwise),
+resolve/dismiss/copy-fix mutations, a semantically-similar-errors panel, and a
+Patterns tab that clusters captured errors via a small pure-Python k-means
+(no numpy dependency) over their stored embeddings.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+
+from textual.app import App, ComposeResult
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.reactive import reactive
+from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
+
+from .ai import AIUnavailableError, get_backend
+from .config import load_config
+from .store import STATUS_OPEN, STATUS_RESOLVED, STATUS_WONT_FIX, Match, Store
+
+_STATUS_BADGE = {
+    "new": "[bold cyan]● new[/bold cyan]",
+    "open": "[bold yellow]● open[/bold yellow]",
+    STATUS_RESOLVED: "[bold green]✓ resolved[/bold green]",
+    STATUS_WONT_FIX: "[dim]✗ wont-fix[/dim]",
+}
+
+_TAG_CHIPS = ["all", "docker", "python", "port", "venv", "network"]
+
+_TAB_ALL = "all"
+_TAB_UNRESOLVED = "unresolved"
+_TAB_RESOLVED = "resolved"
+_TAB_PATTERNS = "patterns"
+
+
+# ---------------------------------------------------------------- tag rules ---
+
+def derive_tags(match: Match) -> List[str]:
+    """Auto-detect tags from error text + command — no DB column, computed at display time."""
+    cmd = (match.failing_command or "").lower()
+    err = (match.error or "").lower()
+    tags: List[str] = []
+    if "docker" in cmd or "docker" in err:
+        tags.append("docker")
+    if "port" in err or "bind" in err or "already in use" in err:
+        tags.append("port")
+    if "modulenotfounderror" in err or "importerror" in err or "pip" in cmd or "pip" in err:
+        tags.append("python")
+    if "venv" in err or "activate" in err or "no module named" in err:
+        tags.append("venv")
+    if "network" in err and "docker" in err:
+        tags.append("network")
+    return tags
+
+
+def _badge_for(match: Match) -> str:
+    if match.status != STATUS_OPEN:
+        return _STATUS_BADGE.get(match.status, match.status)
+    # "new" vs "open" is an age-based display label over the same underlying
+    # open state — captured within the last 24h reads as "new".
+    try:
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(match.timestamp)
+        if age.total_seconds() < 24 * 3600:
+            return _STATUS_BADGE["new"]
+    except (ValueError, TypeError):
+        pass
+    return _STATUS_BADGE["open"]
+
+
+def _relative_date(match: Match) -> str:
+    try:
+        ts = datetime.fromisoformat(match.timestamp)
+    except (ValueError, TypeError):
+        return match.date
+    now = datetime.now(timezone.utc) if ts.tzinfo else datetime.now()
+    delta = now - ts
+    secs = delta.total_seconds()
+    if secs < 3600:
+        return f"{max(1, int(secs // 60))}m ago"
+    if secs < 86400:
+        return f"{int(secs // 3600)}h ago"
+    return f"{int(secs // 86400)}d ago"
+
+
+# ------------------------------------------------------------------- widgets ---
+
+
+class StatsBar(Static):
+    """Open / resolved / wont-fix counts, AI coverage %, most frequent tag."""
+
+    def render_stats(self, errors: List[Match]) -> str:
+        if not errors:
+            return "[dim]No errors captured yet.[/dim]"
+        open_n = sum(1 for e in errors if e.status == STATUS_OPEN)
+        resolved_n = sum(1 for e in errors if e.status == STATUS_RESOLVED)
+        wontfix_n = sum(1 for e in errors if e.status == STATUS_WONT_FIX)
+        with_ai = sum(1 for e in errors if e.ai_explanation)
+        coverage = (with_ai / len(errors) * 100) if errors else 0.0
+        top_tag = self._top_tag(errors)
+        return (
+            f"[bold]{open_n}[/bold] open    "
+            f"[green]{resolved_n}[/green] resolved    "
+            f"[dim]{wontfix_n}[/dim] wont-fix    "
+            f"AI coverage [bold]{coverage:.0f}%[/bold]    "
+            f"most frequent: [bold cyan]{top_tag}[/bold cyan]"
+        )
+
+    @staticmethod
+    def _top_tag(errors: List[Match]) -> str:
+        counts: dict[str, int] = {}
+        for e in errors:
+            for t in derive_tags(e):
+                counts[t] = counts.get(t, 0) + 1
+        if not counts:
+            return "—"
+        return max(counts, key=counts.get)
+
+
+class TabRow(Static):
+    """All | Unresolved | Resolved | Patterns, with live counts. Click or 1-4/p to switch."""
+
+    active: reactive[str] = reactive(_TAB_ALL)
+
+    def render_row(self, errors: List[Match]) -> str:
+        counts = {
+            _TAB_ALL: len(errors),
+            _TAB_UNRESOLVED: sum(1 for e in errors if e.status == STATUS_OPEN),
+            _TAB_RESOLVED: sum(1 for e in errors if e.status == STATUS_RESOLVED),
+        }
+        labels = [
+            (_TAB_ALL, f"All ({counts[_TAB_ALL]})"),
+            (_TAB_UNRESOLVED, f"Unresolved ({counts[_TAB_UNRESOLVED]})"),
+            (_TAB_RESOLVED, f"Resolved ({counts[_TAB_RESOLVED]})"),
+            (_TAB_PATTERNS, "Patterns"),
+        ]
+        parts = []
+        for key, label in labels:
+            style = "reverse bold" if key == self.active else "dim"
+            parts.append(f"[{style}] {label} [/{style}]")
+        return "  ".join(parts)
+
+
+class _Chip(Static):
+    """A single clickable filter chip. Reports clicks via a plain callback
+    (not Textual's Message/bubble system — avoids fragile handler-name magic
+    for what is otherwise a single, simple parent-child relationship)."""
+
+    can_focus = True
+
+    def __init__(self, tag: str, on_click_cb) -> None:
+        super().__init__(tag)
+        self.tag_name = tag
+        self._on_click_cb = on_click_cb
+
+    def set_active(self, active: bool) -> None:
+        self.set_class(active, "-active")
+
+    def on_click(self) -> None:
+        self._on_click_cb(self.tag_name)
+
+
+class FilterChips(Horizontal):
+    """Row of clickable tag filter chips: all | docker | python | port | venv | network."""
+
+    can_focus = True
+    active: reactive[str] = reactive("all")
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.on_select = None  # callback(tag: str), set by the App after mount
+
+    def compose(self) -> ComposeResult:
+        for chip in _TAG_CHIPS:
+            yield _Chip(chip, self._handle_click)
+
+    def _handle_click(self, tag: str) -> None:
+        self.active = tag
+        if self.on_select:
+            self.on_select(tag)
+
+    def on_mount(self) -> None:
+        self._sync_active()
+
+    def watch_active(self, active: str) -> None:
+        self._sync_active()
+
+    def _sync_active(self) -> None:
+        for chip in self.query(_Chip):
+            chip.set_active(chip.tag_name == self.active)
+
+
+class ErrorListPanel(Vertical):
+    """Left panel: search input, filter chips, scrollable error rows."""
+
+    def compose(self) -> ComposeResult:
+        yield Input(placeholder="Search errors…", id="search-input")
+        yield FilterChips(id="filter-chips")
+        yield ListView(id="error-list")
+
+    @staticmethod
+    def row_for(match: Match) -> ListItem:
+        badge = _badge_for(match)
+        cmd = match.failing_command or "?"
+        cmd = cmd if len(cmd) <= 30 else cmd[:27] + "…"
+        first_line = (match.error or "").splitlines()[0] if match.error else ""
+        if len(first_line) > 42:
+            first_line = first_line[:39] + "…"
+        tags = " ".join(f"#{t}" for t in derive_tags(match))
+        text = f"{cmd}\n{badge}  [dim]{_relative_date(match)}[/dim]\n[dim]{first_line}[/dim]"
+        if tags:
+            text += f"\n[cyan]{tags}[/cyan]"
+        item = ListItem(Static(text))
+        item.id = f"error-{match.id}"
+        return item
+
+
+class _SimilarRow(Static):
+    """A single clickable 'similar error' row (id, similarity bar, snippet)."""
+
+    can_focus = True
+
+    def __init__(self, match_id: int, label: str, on_click_cb) -> None:
+        super().__init__(label)
+        self.match_id = match_id
+        self._on_click_cb = on_click_cb
+
+    def on_click(self) -> None:
+        self._on_click_cb(self.match_id)
+
+
+class DetailPanel(VerticalScroll):
+    """Right panel: header/actions, metadata grid, error output, fix, AI explanation, similar errors."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.on_similar_click = None  # callback(error_id: int), set by the App after mount
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="detail-title")
+        yield Static(id="detail-actions")
+        yield Static(id="detail-metadata")
+        yield Label("[bold]Error output[/bold]")
+        yield Static(id="detail-error", classes="code-block")
+        yield Label("[bold]Fix applied[/bold]")
+        yield Static(id="detail-fix", classes="code-block")
+        yield Label("[bold]AI explanation[/bold]")
+        yield Static(id="detail-ai", classes="code-block")
+        yield Label("[bold]Semantically similar errors[/bold]", id="similar-label")
+        yield Vertical(id="detail-similar")
+
+    def show_empty(self) -> None:
+        self.query_one("#detail-title", Static).update("[dim]No error selected.[/dim]")
+        for wid in ("detail-actions", "detail-metadata", "detail-error", "detail-fix", "detail-ai"):
+            self.query_one(f"#{wid}", Static).update("")
+        self.query_one("#similar-label", Label).display = False
+        self.query_one("#detail-similar", Vertical).display = False
+
+    async def show(self, match: Match, similar: Optional[List[Match]]) -> None:
+        self.query_one("#detail-title", Static).update(f"[bold]#{match.id}  {match.failing_command or '?'}[/bold]")
+        if match.status == STATUS_OPEN:
+            resolve_label = "[reverse] r mark resolved [/reverse]"
+            dismiss_label = "[reverse] d dismiss [/reverse]"
+        elif match.status == STATUS_RESOLVED:
+            resolve_label = "[dim]already resolved[/dim]"
+            dismiss_label = "[reverse] d dismiss [/reverse]"
+        else:  # wont-fix
+            resolve_label = "[reverse] r mark resolved [/reverse]"
+            dismiss_label = "[dim]already dismissed[/dim]"
+        self.query_one("#detail-actions", Static).update(
+            f"[reverse] c copy fix [/reverse]  {resolve_label}  {dismiss_label}"
+        )
+        self.query_one("#detail-metadata", Static).update(
+            f"command:    {match.failing_command or '-'}\n"
+            f"exit code:  {match.exit_code if match.exit_code is not None else '—'}\n"
+            f"directory:  {match.cwd or '—'}\n"
+            f"git commit: {match.git_commit or '—'}\n"
+            f"captured:   {match.timestamp}\n"
+            f"resolved:   {match.resolved_at or '—'}"
+        )
+        self.query_one("#detail-error", Static).update(match.error or "[dim](no error text)[/dim]")
+        self.query_one("#detail-fix", Static).update(
+            match.fix or "[dim]Not resolved yet — press 'r' to mark resolved.[/dim]"
+        )
+        if match.ai_explanation:
+            model = _current_gen_model()
+            self.query_one("#detail-ai", Static).update(f"[dim](AI-inferred · {model})[/dim]\n{match.ai_explanation}")
+        else:
+            self.query_one("#detail-ai", Static).update(
+                "[dim]Resolve this error to generate an AI explanation.[/dim]"
+            )
+        await self._show_similar(similar)
+
+    async def _show_similar(self, similar: Optional[List[Match]]) -> None:
+        label = self.query_one("#similar-label", Label)
+        container = self.query_one("#detail-similar", Vertical)
+        if similar is None:
+            # Embeddings unreachable — hide the section entirely, no error shown.
+            label.display = False
+            container.display = False
+            return
+        label.display = True
+        container.display = True
+        await container.remove_children()
+        if not similar:
+            await container.mount(Static("[dim]No similar errors found.[/dim]"))
+            return
+        rows = []
+        for m in similar:
+            pct = round(m.score * 100)
+            filled = max(0, min(20, round(pct / 5)))
+            bar = "█" * filled + "░" * (20 - filled)
+            snippet = (m.error or "").splitlines()[0] if m.error else ""
+            if len(snippet) > 46:
+                snippet = snippet[:43] + "…"
+            row_text = f"#{m.id}  {pct:>3}%  {bar}  {snippet}"
+            rows.append(_SimilarRow(m.id, row_text, self._on_similar_row_click))
+        await container.mount_all(rows)
+
+    def _on_similar_row_click(self, error_id: int) -> None:
+        if self.on_similar_click:
+            self.on_similar_click(error_id)
+
+
+def _current_gen_model() -> str:
+    ai = load_config().get("ai", {})
+    provider = str(ai.get("provider", "ollama"))
+    section = ai.get(provider, {}) if isinstance(ai.get(provider), dict) else {}
+    return str(section.get("gen_model", provider))
+
+
+# ------------------------------------------------------------------ k-means ---
+# Pure-Python k-means (no numpy) — the error/embedding counts this runs over
+# (tens to low hundreds of local errors, not a production ML workload) don't
+# justify the dependency.
+
+def _normalize(vec: List[float]) -> List[float]:
+    norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+    return [x / norm for x in vec]
+
+
+def _euclidean(a: List[float], b: List[float]) -> float:
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
+def kmeans(vectors: List[List[float]], k: int, iterations: int = 25, seed: int = 42) -> List[int]:
+    """Cluster ``vectors`` (already L2-normalized) into ``k`` clusters.
+
+    Returns a cluster index per input vector. Normalizing first makes
+    Euclidean distance monotonic with cosine similarity, matching how the
+    rest of errnest compares embeddings.
+    """
+    n = len(vectors)
+    k = max(1, min(k, n))
+    rng = random.Random(seed)
+    centroids = [list(v) for v in rng.sample(vectors, k)]
+    assignments = [0] * n
+
+    for _ in range(iterations):
+        changed = False
+        for i, v in enumerate(vectors):
+            dists = [_euclidean(v, c) for c in centroids]
+            best = dists.index(min(dists))
+            if assignments[i] != best:
+                changed = True
+            assignments[i] = best
+
+        new_centroids = []
+        for ci in range(k):
+            members = [vectors[i] for i in range(n) if assignments[i] == ci]
+            if not members:
+                new_centroids.append(centroids[ci])  # keep stale centroid; no member to average
+                continue
+            dim = len(members[0])
+            new_centroids.append([sum(m[d] for m in members) / len(members) for d in range(dim)])
+        centroids = new_centroids
+
+        if not changed:
+            break
+
+    return assignments
+
+
+@dataclass
+class ClusterSummary:
+    label: str
+    count: int
+    examples: List[str]
+    resolution_rate: float
+
+
+def _command_prefix(command: Optional[str]) -> str:
+    cmd = (command or "").strip()
+    return cmd.split()[0] if cmd else "?"
+
+
+def compute_clusters(pairs: List[Tuple[Match, List[float]]], k: int = 5) -> List[ClusterSummary]:
+    """Cluster (Match, embedding) pairs and summarize each cluster for display."""
+    if len(pairs) < 2:
+        return []
+    matches = [m for m, _ in pairs]
+    vectors = [_normalize(vec) for _, vec in pairs]
+    assignments = kmeans(vectors, k)
+
+    grouped: Dict[int, List[Match]] = defaultdict(list)
+    for idx, cluster_id in enumerate(assignments):
+        grouped[cluster_id].append(matches[idx])
+
+    summaries = []
+    for members in grouped.values():
+        prefixes = Counter(_command_prefix(m.failing_command) for m in members)
+        label = prefixes.most_common(1)[0][0]
+        examples = []
+        for m in members[:2]:
+            line = (m.error or "").splitlines()[0] if m.error else ""
+            examples.append(line[:70] + ("…" if len(line) > 70 else ""))
+        resolved_n = sum(1 for m in members if m.status == STATUS_RESOLVED)
+        summaries.append(
+            ClusterSummary(
+                label=label,
+                count=len(members),
+                examples=examples,
+                resolution_rate=(resolved_n / len(members) * 100) if members else 0.0,
+            )
+        )
+    summaries.sort(key=lambda c: c.count, reverse=True)
+    return summaries
+
+
+class PatternsView(Static):
+    """Full-width Patterns tab: k-means clusters over stored embeddings."""
+
+    def show_need_more(self, current: int) -> None:
+        self.update(f"[dim]Need 20+ errors for pattern analysis — currently {current}.[/dim]")
+
+    def show_clusters(self, clusters: List[ClusterSummary]) -> None:
+        if not clusters:
+            self.update(
+                "[dim]No clusterable errors yet — embeddings are missing for every "
+                "captured error (was the embed backend down when they were captured?).[/dim]"
+            )
+            return
+        lines = []
+        for i, c in enumerate(clusters, 1):
+            lines.append(
+                f"[bold cyan]Cluster {i}: {c.label}[/bold cyan]  "
+                f"[dim]{c.count} error{'s' if c.count != 1 else ''} · "
+                f"{c.resolution_rate:.0f}% resolved[/dim]"
+            )
+            for example in c.examples:
+                lines.append(f"    [dim]{example}[/dim]")
+            lines.append("")
+        self.update("\n".join(lines).rstrip())
+
+
+class MainArea(Horizontal):
+    def compose(self) -> ComposeResult:
+        yield ErrorListPanel(id="left-panel")
+        yield DetailPanel(id="right-panel")
+
+
+# ---------------------------------------------------------------------- app ---
+
+
+class ErrnestDashboard(App):
+    """errnest's interactive TUI dashboard."""
+
+    CSS = """
+    #left-panel {
+        width: 44;
+        border-right: solid $accent;
+        padding: 0 1;
+    }
+    #right-panel {
+        padding: 0 2;
+    }
+    #search-input {
+        margin-bottom: 1;
+    }
+    #filter-chips {
+        margin-bottom: 1;
+        height: 1;
+        overflow-x: hidden;
+    }
+    _Chip {
+        width: auto;
+        margin-right: 1;
+        color: $text-muted;
+    }
+    _Chip.-active {
+        background: $accent;
+        color: $text;
+        text-style: bold;
+    }
+    .code-block {
+        background: $panel;
+        border: round $accent;
+        padding: 1 2;
+        margin-bottom: 1;
+    }
+    StatsBar {
+        height: 1;
+        padding: 0 2;
+        background: $boost;
+    }
+    TabRow {
+        height: 1;
+        padding: 0 2;
+    }
+    #detail-actions {
+        margin-bottom: 1;
+    }
+    #detail-metadata {
+        margin-bottom: 1;
+    }
+    #onboarding {
+        content-align: center middle;
+        height: 100%;
+    }
+    _SimilarRow {
+        height: 1;
+        margin-bottom: 0;
+    }
+    _SimilarRow:hover {
+        background: $boost;
+        text-style: bold;
+    }
+    """
+
+    BINDINGS = [
+        ("j", "cursor_down", "Down"),
+        ("k", "cursor_up", "Up"),
+        ("r", "mark_resolved", "Resolve"),
+        ("d", "dismiss", "Dismiss"),
+        ("c", "copy_fix", "Copy fix"),
+        ("s", "focus_search", "Search"),
+        ("/", "focus_filters", "Filters"),
+        ("p", "show_patterns", "Patterns"),
+        ("1", "tab_all", "All"),
+        ("2", "tab_unresolved", "Unresolved"),
+        ("3", "tab_resolved", "Resolved"),
+        ("4", "tab_patterns", "Patterns"),
+        ("q", "quit", "Quit"),
+        ("ctrl+c", "quit", "Quit"),
+    ]
+
+    def __init__(self, store: Optional[Store] = None) -> None:
+        super().__init__()
+        # One shared Store for the whole app — no duplicate DB connections.
+        self._store = store or Store()
+        self._all_errors: List[Match] = []
+        self._visible: List[Match] = []
+        self._selected_id: Optional[int] = None
+        self._active_tab = _TAB_ALL
+        self._active_tag = "all"
+        self._search_query = ""
+        self._embed_offline = False
+        self._patterns_cache: Optional[List[ClusterSummary]] = None
+        self._search_timer = None
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=False)
+        yield StatsBar()
+        yield TabRow()
+        with Vertical(id="content"):
+            yield MainArea()
+            yield PatternsView(id="patterns-view")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.title = "errnest"
+        self.query_one("#patterns-view", PatternsView).display = False
+        self.query_one(FilterChips).on_select = self._on_tag_selected
+        self.query_one(DetailPanel).on_similar_click = self._on_similar_click
+        self.reload_data()
+        # Input auto-focuses on mount and would otherwise swallow every
+        # keystroke (including 1/2/3/4/p/r/d/c) as literal text. Default
+        # focus to the list so single-key bindings work immediately; 's'
+        # moves focus to search explicitly, and escape/enter return it here.
+        self.query_one("#error-list", ListView).focus()
+
+    def on_key(self, event) -> None:
+        if event.key in ("escape", "enter") and self.focused is self.query_one("#search-input", Input):
+            self.query_one("#error-list", ListView).focus()
+
+    def _on_tag_selected(self, tag: str) -> None:
+        self._active_tag = tag
+        self.run_worker(self._apply_filters(), exclusive=True)
+
+    def _on_similar_click(self, error_id: int) -> None:
+        # Clicking a similar-error row navigates to it in the left panel —
+        # reset filters so it's guaranteed visible regardless of current tab/
+        # tag/search state, then select it.
+        self._active_tab = _TAB_ALL
+        self._active_tag = "all"
+        self._search_query = ""
+        self.query_one("#search-input", Input).value = ""
+        self.query_one(TabRow).active = _TAB_ALL
+        self.query_one(FilterChips).active = "all"
+        main = self.query_one(MainArea)
+        patterns = self.query_one("#patterns-view", PatternsView)
+        main.display = True
+        patterns.display = False
+        self._selected_id = error_id
+        self.run_worker(self._apply_filters(), exclusive=True)
+
+    # -- data loading ---------------------------------------------------------
+    def reload_data(self) -> None:
+        self._all_errors = self._store.list_errors()
+        self._refresh_header()
+        # Probed once per reload (not per keystroke) so typing in search
+        # doesn't hammer Ollama: search needs *embeddings* specifically,
+        # which can be up even when the gen model isn't (e.g. gen_model not
+        # pulled) — a separate condition from the header's provider status.
+        self._embed_offline = self._probe_embed_offline()
+        self.run_worker(self._apply_filters(), exclusive=True)
+
+    def _refresh_header(self) -> None:
+        provider, model = self._provider_status()
+        n = len(self._all_errors)
+        self.sub_title = f"provider: {provider} · {model} · {n} error{'s' if n != 1 else ''}"
+        self.query_one(StatsBar).update(self.query_one(StatsBar).render_stats(self._all_errors))
+        self.query_one(TabRow).update(self.query_one(TabRow).render_row(self._all_errors))
+
+    @staticmethod
+    def _probe_embed_offline() -> bool:
+        from .ai import get_embed_backend
+
+        try:
+            get_embed_backend().embed("ping")
+        except Exception:  # noqa: BLE001
+            return True
+        return False
+
+    @staticmethod
+    def _provider_status() -> tuple[str, str]:
+        ai = load_config().get("ai", {})
+        provider = str(ai.get("provider", "ollama"))
+        section = ai.get(provider, {}) if isinstance(ai.get(provider), dict) else {}
+        model = str(section.get("gen_model", "?"))
+        try:
+            get_backend().generate("ping")
+        except AIUnavailableError:
+            return "offline", model
+        except Exception:  # noqa: BLE001
+            return "offline", model
+        return provider, model
+
+    # -- filtering --------------------------------------------------------
+    async def _apply_filters(self) -> None:
+        errors = self._all_errors
+
+        if self._active_tab == _TAB_UNRESOLVED:
+            errors = [e for e in errors if e.status == STATUS_OPEN]
+        elif self._active_tab == _TAB_RESOLVED:
+            errors = [e for e in errors if e.status == STATUS_RESOLVED]
+
+        if self._active_tag != "all":
+            errors = [e for e in errors if self._active_tag in derive_tags(e)]
+
+        if self._search_query.strip():
+            errors = self._search(self._search_query.strip(), errors)
+
+        self._visible = errors
+        await self._render_list()
+
+    def _substring_filter(self, query: str, pool: List[Match]) -> List[Match]:
+        ql = query.lower()
+        return [
+            e for e in pool
+            if ql in (e.failing_command or "").lower() or ql in (e.error or "").lower()
+        ]
+
+    def _search(self, query: str, pool: List[Match]) -> List[Match]:
+        if len(query) <= 2:
+            return self._substring_filter(query, pool)
+        if self._embed_offline:
+            # No embeddings reachable — degrade to a substring filter (the
+            # dashboard's stand-in for "SQL LIKE"; the pool is already loaded
+            # in memory, so this needs no extra query).
+            return self._substring_filter(query, pool)
+        # Embeddings reachable: rank the pool by semantic similarity. This is
+        # a *reorder*, not a hard include/exclude filter — standard semantic
+        # search UX (store.search() itself applies no relevance threshold).
+        pool_ids = {e.id for e in pool}
+        ranked = self._store.search(query, top_k=len(pool))
+        by_id = {e.id: e for e in pool}
+        return [by_id[m.id] for m in ranked if m.id in pool_ids]
+
+    async def _render_list(self) -> None:
+        list_view = self.query_one("#error-list", ListView)
+        await list_view.clear()
+        left = self.query_one("#left-panel", ErrorListPanel)
+        onboarding = self.query(".onboarding")
+        if not self._all_errors:
+            if not onboarding:
+                await left.mount(
+                    Static(
+                        "No errors captured yet.\n\n"
+                        "Run:  eval \"$(errnest shell-init zsh)\"\n"
+                        "then: errnest capture   after your next failed command.",
+                        id="onboarding",
+                        classes="onboarding",
+                    )
+                )
+            return
+        for widget in onboarding:
+            await widget.remove()
+        await list_view.extend(ErrorListPanel.row_for(match) for match in self._visible)
+        if self._visible:
+            ids = [e.id for e in self._visible]
+            if self._selected_id not in ids:
+                self._selected_id = ids[0]
+            # `clear()` resets index to None; give it a concrete starting
+            # index so j/k (cursor_down/up) advance from a known position
+            # instead of re-highlighting the same first row on first press.
+            list_view.index = ids.index(self._selected_id)
+            await self._show_selected()
+        else:
+            self._selected_id = None
+            self.query_one("#right-panel", DetailPanel).show_empty()
+
+    async def _show_selected(self) -> None:
+        match = next((e for e in self._visible if e.id == self._selected_id), None)
+        if match is not None:
+            similar = self._compute_similar(match)
+            await self.query_one("#right-panel", DetailPanel).show(match, similar)
+
+    def _compute_similar(self, match: Match) -> Optional[List[Match]]:
+        if self._embed_offline:
+            return None
+        return self._store.similar_to(match.id, top_k=3)
+
+    # -- selection ----------------------------------------------------------
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        if event.item is None or event.item.id is None:
+            return
+        self._selected_id = int(event.item.id.removeprefix("error-"))
+        self.run_worker(self._show_selected(), exclusive=True, group="detail")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "search-input":
+            return
+        self._search_query = event.value
+        if self._search_timer is not None:
+            self._search_timer.stop()
+        # Debounce 300ms so we don't re-run search on every keystroke.
+        self._search_timer = self.set_timer(0.3, self._debounced_search)
+
+    def _debounced_search(self) -> None:
+        self.run_worker(self._apply_filters(), exclusive=True)
+
+    # -- tab / tag switching -------------------------------------------------
+    def _set_tab(self, tab: str) -> None:
+        self._active_tab = tab
+        self.query_one(TabRow).active = tab
+        self.query_one(TabRow).update(self.query_one(TabRow).render_row(self._all_errors))
+        patterns = self.query_one("#patterns-view", PatternsView)
+        main = self.query_one(MainArea)
+        if tab == _TAB_PATTERNS:
+            main.display = False
+            patterns.display = True
+            n = len(self._all_errors)
+            if n < 20:
+                patterns.show_need_more(n)
+            else:
+                if self._patterns_cache is None:
+                    # Computed once per session, not on every tab switch —
+                    # k-means over embeddings isn't free, and the spec is
+                    # explicit that switching tabs shouldn't re-run it.
+                    pairs = self._store.list_with_embeddings()
+                    self._patterns_cache = compute_clusters(pairs, k=5)
+                patterns.show_clusters(self._patterns_cache)
+        else:
+            main.display = True
+            patterns.display = False
+            self.run_worker(self._apply_filters(), exclusive=True)
+
+    def action_tab_all(self) -> None:
+        self._set_tab(_TAB_ALL)
+
+    def action_tab_unresolved(self) -> None:
+        self._set_tab(_TAB_UNRESOLVED)
+
+    def action_tab_resolved(self) -> None:
+        self._set_tab(_TAB_RESOLVED)
+
+    def action_tab_patterns(self) -> None:
+        self._set_tab(_TAB_PATTERNS)
+
+    def action_show_patterns(self) -> None:
+        self._set_tab(_TAB_PATTERNS)
+
+    # -- navigation -----------------------------------------------------------
+    def action_cursor_down(self) -> None:
+        self.query_one("#error-list", ListView).action_cursor_down()
+
+    def action_cursor_up(self) -> None:
+        self.query_one("#error-list", ListView).action_cursor_up()
+
+    def action_focus_search(self) -> None:
+        self.query_one("#search-input", Input).focus()
+
+    def action_focus_filters(self) -> None:
+        self.query_one("#filter-chips", FilterChips).focus()
+
+    # -- mutation actions -----------------------------------------------------
+    def _selected_match(self) -> Optional[Match]:
+        if self._selected_id is None:
+            return None
+        return next((e for e in self._all_errors if e.id == self._selected_id), None)
+
+    def action_mark_resolved(self) -> None:
+        match = self._selected_match()
+        if match is None or match.status == STATUS_RESOLVED:
+            return
+        # Dashboard's 'r' is a quick "mark done" toggle — it keeps whatever
+        # fix text already exists (often none). `errnest resolve <id> "..."`
+        # remains the way to attach detailed fix text.
+        self._store.set_fix(match.id, match.fix)
+        self.notify(f"Error #{match.id} marked resolved.")
+        self.reload_data()
+
+    def action_dismiss(self) -> None:
+        match = self._selected_match()
+        if match is None or match.status == STATUS_WONT_FIX:
+            return
+        self._store.dismiss(match.id)
+        self.notify(f"Error #{match.id} marked won't-fix.")
+        self.reload_data()
+
+    def action_copy_fix(self) -> None:
+        match = self._selected_match()
+        if match is None:
+            return
+        if not match.fix:
+            self.notify("No fix text to copy yet.", severity="warning")
+            return
+        self.copy_to_clipboard(match.fix)
+        self.notify(f"Copied fix for #{match.id} to clipboard.")
+
+
+def main() -> None:
+    ErrnestDashboard().run()
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()
