@@ -172,7 +172,7 @@ def _install_fake_gemini(monkeypatch):
 
 def test_gemini_embed_and_generate(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "g-test")
-    genai = _install_fake_gemini(monkeypatch)
+    _install_fake_gemini(monkeypatch)
 
     from errnest.ai.gemini import GeminiBackend
 
